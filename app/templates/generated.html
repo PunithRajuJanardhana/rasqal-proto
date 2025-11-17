@@ -1,0 +1,40 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8"><title>Generated Questions</title>
+    <style> .q { margin-bottom: 1.2rem; } </style>
+  </head>
+  <body>
+    <h3>Generated for module: {{ module.name }}</h3>
+    <form id="quiz">
+      {% for q in questions %}
+        <div class="q" data-qid="{{ q.id }}" data-correct="{{ q.correct_answer|e }}">
+          <div><strong>Q{{ q.id }}:</strong> {{ q.text }}</div>
+          <div>
+            {% for choice in q.choices %}
+              <label><input type="radio" name="q_{{ q.id }}" value="{{ choice|e }}"> {{ choice }}</label><br>
+            {% endfor %}
+          </div>
+        </div>
+      {% endfor %}
+      <button type="button" id="grade">Check answers</button>
+    </form>
+    <div id="result"></div>
+
+    <script>
+      document.getElementById('grade').addEventListener('click', function(){
+        const qs = document.querySelectorAll('.q');
+        let total = qs.length, correct = 0;
+        qs.forEach(function(el){
+          const qid = el.getAttribute('data-qid');
+          const correctAns = el.getAttribute('data-correct');
+          const radios = document.getElementsByName('q_'+qid);
+          let chosen = null;
+          for(const r of radios){ if(r.checked){ chosen = r.value; break; } }
+          if(chosen === correctAns){ correct += 1; }
+        });
+        document.getElementById('result').innerText = `Score: ${correct}/${total} (${Math.round((correct/total)*100)}%)`;
+      });
+    </script>
+  </body>
+</html>

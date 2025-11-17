@@ -1,0 +1,12 @@
+<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Modules</title></head>
+  <body>
+    <h3>Modules</h3>
+    <ul>
+      {% for m in modules %}
+        <li>{{ m.id }} - {{ m.name }} - <a href="/modules/{{m.id}}/generate?count=5">Generate 5 MCQs</a> - <a href="/modules/{{m.id}}/questions">View questions</a></li>
+      {% endfor %}
+    </ul>
+  </body>
+</html>
