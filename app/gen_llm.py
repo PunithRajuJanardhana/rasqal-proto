@@ -12,7 +12,7 @@ load_dotenv()
 logger = logging.getLogger("gen_llm")
 logging.basicConfig(level=logging.INFO)
 
-TIMEOUT_SECONDS = int(os.getenv("LLM_TIMEOUT_SECONDS", "8"))
+TIMEOUT_SECONDS = int(os.getenv("LLM_TIMEOUT_SECONDS", "120"))
 
 # Simple local deterministic fallback implementations
 STOPWORDS = {"the","and","for","with","that","this","from","using","use","about",
@@ -388,8 +388,21 @@ def _call_gemini(prompt: str) -> str:
         import google.generativeai as genai
     except Exception as e:
         raise RuntimeError("google-generativeai not available") from e
-
-    genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
+    
+    # Allow users to provide a Jetstream key via `JETSTREAM_API_KEY` or fall back to `GEMINI_API_KEY`.
+    api_key = os.getenv("JETSTREAM_API_KEY") or os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise RuntimeError("Gemini/Jetstream API key not set (set JETSTREAM_API_KEY or GEMINI_API_KEY)")
+    
+    # Support custom base URL for Jetstream or other Gemini-compatible endpoints
+    base_url = os.getenv("JETSTREAM_BASE_URL")
+    if base_url:
+        logger.info(f"Using custom Jetstream endpoint: {base_url}")
+        import google.ai.generativelanguage as glm
+        # Configure with custom transport for Jetstream endpoint
+        genai.configure(api_key=api_key, transport='rest', client_options={'api_endpoint': base_url})
+    else:
+        genai.configure(api_key=api_key)
     models = [os.getenv("GEMINI_MODEL", "gemini-1.5-flash-latest")]
 
     result_q = queue.Queue()
@@ -429,35 +442,76 @@ def _call_openai(prompt: str) -> str:
         from openai import OpenAI
     except Exception as e:
         raise RuntimeError("openai package not available") from e
-    # Use environment variable for API key and avoid passing constructor kwargs
-    # which can conflict with different client versions. The official client
-    # reads OPENAI_API_KEY from the environment.
-    if os.getenv("OPENAI_API_KEY"):
-        os.environ.setdefault("OPENAI_API_KEY", os.getenv("OPENAI_API_KEY"))
-    client = OpenAI()
+    
+    # Support Jetstream or custom OpenAI-compatible endpoints
+    api_key = os.getenv("JETSTREAM_API_KEY") or os.getenv("OPENAI_API_KEY")
+    base_url = os.getenv("JETSTREAM_BASE_URL") or os.getenv("OPENAI_API_BASE")
+    model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+    
+    if not api_key:
+        raise RuntimeError("API key not set (set JETSTREAM_API_KEY or OPENAI_API_KEY)")
+    
+    # Create client with custom base URL if provided
+    client_kwargs = {"api_key": api_key}
+    if base_url:
+        client_kwargs["base_url"] = base_url
+        logger.info(f"Using custom OpenAI-compatible endpoint: {base_url}")
+    
+    client = OpenAI(**client_kwargs)
+    
     try:
         resp = client.chat.completions.create(
-            model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-            messages=[{"role": "user", "content": prompt}]
+            model=model,
+            messages=[{"role": "user", "content": prompt}],
+            timeout=TIMEOUT_SECONDS
         )
-        # resp.choices may be present in older/newer clients; handle gracefully
-        try:
-            return resp.choices[0].message.content
-        except Exception:
-            return str(resp)
+        return resp.choices[0].message.content
     except Exception as e:
-        logger.exception("OpenAI call failed")
+        logger.exception(f"OpenAI/Jetstream call failed: {e}")
         raise
 
 
 def _llm_call(prompt: str) -> str:
     provider = os.getenv("LLM_PROVIDER", "gemini").lower()
-    if provider == "gemini":
+    # Support explicit 'jetstream' alias which maps to the Gemini/Jetstream wrapper.
+    if provider in ("gemini", "jetstream"):
         return _call_gemini(prompt)
     elif provider == "openai":
         return _call_openai(prompt)
     else:
-        raise RuntimeError("Unknown LLM_PROVIDER")
+        raise RuntimeError("Unknown LLM_PROVIDER: set LLM_PROVIDER to 'jetstream', 'gemini' or 'openai'")
+
+
+def _extract_json_from_llm_response(text: str) -> dict:
+    """Extract JSON from LLM response that may contain reasoning tokens like <think>...</think>."""
+    # Remove <think> tags and content
+    cleaned = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
+    cleaned = re.sub(r'</?think>', '', cleaned)
+    
+    # Try direct parse first
+    try:
+        return json.loads(cleaned.strip())
+    except Exception:
+        pass
+    
+    # Find JSON object in text
+    start = cleaned.find('{')
+    end = cleaned.rfind('}')
+    if start != -1 and end != -1 and end > start:
+        try:
+            return json.loads(cleaned[start:end+1])
+        except Exception:
+            pass
+    
+    # Try to find json in code blocks
+    json_match = re.search(r'```(?:json)?\s*({.*?})\s*```', cleaned, re.DOTALL)
+    if json_match:
+        try:
+            return json.loads(json_match.group(1))
+        except Exception:
+            pass
+    
+    return None
 
 
 def generate_mcq_from_lo(lo_text: str, module_texts: List[str] = None, module_name: str = None) -> Tuple[str, List[str], str]:
@@ -467,34 +521,49 @@ def generate_mcq_from_lo(lo_text: str, module_texts: List[str] = None, module_na
     if os.getenv("LLM_PROVIDER", "gemini").lower() == "offline":
         # Pass module_texts/module_name to offline generator so it can build better distractors
         return _offline_mcq(lo_text, module_texts=module_texts, module_name=module_name)
-    prompt = f"Generate a short 4-option MCQ for the learning objective:\n\n{lo_text}\n\nReturn JSON: {json.dumps({'stem':'string','choices':['a','b','c','d'],'correct_index':0})}"
+    
+    # Improved prompt for DeepSeek-R1 and other reasoning models
+    module_context = f"\nModule: {module_name}" if module_name else ""
+    prompt = f"""Create a multiple choice question for computer science students.{module_context}
+
+Learning Objective: {lo_text}
+
+Requirements:
+- Write a clear, specific question stem about {module_name or 'this topic'}
+- Provide exactly 4 answer choices
+- Make choices realistic and plausible
+- Only one choice should be correct
+
+Return ONLY valid JSON in this exact format:
+{json.dumps({'stem': 'Your question here?', 'choices': ['Choice A', 'Choice B', 'Choice C', 'Choice D'], 'correct_index': 0}, indent=2)}
+
+Do not include explanations outside the JSON. The correct_index is 0-3 indicating which choice is correct."""
+    
     try:
         txt = _llm_call(prompt)
-        # try to parse JSON substring
-        try:
-            data = json.loads(txt)
-        except Exception:
-            s = txt.find("{")
-            e = txt.rfind("}")
-            if s != -1 and e != -1:
-                try:
-                    data = json.loads(txt[s:e+1])
-                except Exception:
-                    data = None
-            else:
-                data = None
+        logger.info(f"LLM response length: {len(txt)} chars")
+        
+        data = _extract_json_from_llm_response(txt)
+        
         if data:
-            stem = (data.get("stem") or lo_text).strip()
+            stem = (data.get("stem") or "").strip()
             choices = data.get("choices") or []
             ci = int(data.get("correct_index", 0)) if data.get("correct_index") is not None else 0
-            if not choices or len(choices) < 4:
-                raise ValueError("LLM returned invalid choices")
-            correct = choices[ci] if 0 <= ci < len(choices) else choices[0]
-            return stem, choices, correct
+            
+            if stem and choices and len(choices) >= 4:
+                correct = choices[ci] if 0 <= ci < len(choices) else choices[0]
+                logger.info(f"Successfully parsed LLM MCQ: {stem[:50]}...")
+                return stem, choices[:4], correct
+            else:
+                logger.warning(f"LLM returned incomplete data: stem={bool(stem)}, choices={len(choices)}")
+        else:
+            logger.warning(f"Failed to parse JSON from LLM response")
     except Exception as e:
-        logger.info(f"LLM failed or timed out: {e}")
+        logger.exception(f"LLM failed: {e}")
+    
     # fallback
-    return _offline_mcq(lo_text)
+    logger.info("Falling back to offline generator")
+    return _offline_mcq(lo_text, module_texts=module_texts, module_name=module_name)
 
 
 def llm_mcq_for_objectives(objectives: List[str], count: int = 5) -> List[dict]:
